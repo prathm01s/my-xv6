@@ -122,3 +122,23 @@ sys_getreadcount(void)
   release(&readcount.lock);
   return count;
 }
+
+uint64
+sys_setnice(void)
+{
+  int nice;
+  struct proc *p = myproc();
+
+  argint(0, &nice);
+  
+  // Clamp nice value to valid range [-20, 19]
+  if(nice < -20) nice = -20;
+  if(nice > 19) nice = 19;
+  
+  acquire(&p->lock);
+  p->nice = nice;
+  p->weight = calculate_weight(nice);
+  release(&p->lock);
+  
+  return 0;
+}

@@ -149,6 +149,8 @@ UPROGS=\
 	$U/_dorphan\
 	$U/_readcount\
 	$U/_fcfstest\
+	$U/_cfstest\
+	$U/_schedulertests\
 
 fs.img: mkfs/mkfs README $(UPROGS)
 	mkfs/mkfs fs.img README $(UPROGS)

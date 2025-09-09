@@ -105,4 +105,8 @@ struct proc {
   struct inode *cwd;           // Current directory
   char name[16];               // Process name (debugging)
   uint64 ctime;                // Creation time (for FCFS scheduling)
+  int nice;                    // Nice value (for CFS scheduling)
+  uint64 vruntime;             // Virtual runtime (for CFS scheduling)
+  uint64 weight;               // Process weight (for CFS scheduling)
+  uint64 time_slice;           // Current time slice (for CFS scheduling)
 };

@@ -6,6 +6,11 @@
 #include "proc.h"
 #include "defs.h"
 
+// CFS Constants
+#define CFS_TARGET_LATENCY 48    // Target latency in ticks
+#define CFS_MIN_GRANULARITY 3    // Minimum time slice in ticks
+#define CFS_NICE_0_WEIGHT 1024   // Weight for nice value 0
+
 struct cpu cpus[NCPU];
 
 struct proc proc[NPROC];
@@ -102,6 +107,68 @@ allocpid()
   return pid;
 }
 
+// Calculate process weight based on nice value
+// Nice 0: weight = 1024
+// Nice -20: weight = 88761 (highest priority)
+// Nice 19: weight = 15 (lowest priority)
+// Use approximation: weight = 1024 / (1.25 ^ nice)
+uint64
+calculate_weight(int nice)
+{
+  if (nice == 0) {
+    return CFS_NICE_0_WEIGHT;
+  }
+  
+  // For positive nice values (lower priority)
+  if (nice > 0) {
+    uint64 weight = CFS_NICE_0_WEIGHT;
+    for (int i = 0; i < nice; i++) {
+      weight = (weight * 4) / 5;  // Divide by 1.25 (multiply by 4/5)
+    }
+    return weight < 1 ? 1 : weight;  // Ensure minimum weight of 1
+  }
+  
+  // For negative nice values (higher priority)
+  uint64 weight = CFS_NICE_0_WEIGHT;
+  for (int i = 0; i < -nice; i++) {
+    weight = (weight * 5) / 4;  // Multiply by 1.25 (multiply by 5/4)
+  }
+  return weight;
+}
+
+// Update virtual runtime for a process
+// vruntime represents CPU time normalized by weight
+void
+update_vruntime(struct proc *p, uint64 ticks)
+{
+  if (p->weight > 0) {
+    // vruntime += ticks * (NICE_0_WEIGHT / weight)
+    p->vruntime += (ticks * CFS_NICE_0_WEIGHT) / p->weight;
+  }
+}
+
+// Calculate dynamic time slice based on number of runnable processes
+uint64
+calculate_time_slice(void)
+{
+  struct proc *p;
+  int runnable_count = 0;
+  
+  // Count runnable processes
+  for(p = proc; p < &proc[NPROC]; p++) {
+    if(p->state == RUNNABLE || p->state == RUNNING) {
+      runnable_count++;
+    }
+  }
+  
+  if (runnable_count == 0) {
+    return CFS_MIN_GRANULARITY;
+  }
+  
+  uint64 time_slice = CFS_TARGET_LATENCY / runnable_count;
+  return time_slice < CFS_MIN_GRANULARITY ? CFS_MIN_GRANULARITY : time_slice;
+}
+
 // Look in the process table for an UNUSED proc.
 // If found, initialize state required to run in the kernel,
 // and return with p->lock held.
@@ -150,6 +217,12 @@ found:
   acquire(&tickslock);
   p->ctime = ticks;
   release(&tickslock);
+
+  // Initialize CFS fields
+  p->nice = 0;                           // Default nice value
+  p->weight = calculate_weight(p->nice); // Calculate weight based on nice
+  p->vruntime = 0;                       // Start with 0 virtual runtime
+  p->time_slice = 0;                     // Will be calculated dynamically
 
   return p;
 }
@@ -441,7 +514,65 @@ scheduler(void)
 
     int found = 0;
 
-#ifdef FCFS
+#ifdef CFS
+    // CFS Scheduler: Find the RUNNABLE process with smallest vruntime
+    struct proc *best_proc = 0;
+    uint64 min_vruntime = 0;
+    
+    // Find the process with minimum vruntime among RUNNABLE processes
+    for(p = proc; p < &proc[NPROC]; p++) {
+      acquire(&p->lock);
+      if(p->state == RUNNABLE) {
+        if(best_proc == 0 || p->vruntime < min_vruntime) {
+          if(best_proc != 0) {
+            release(&best_proc->lock);
+          }
+          best_proc = p;
+          min_vruntime = p->vruntime;
+          // Don't release p->lock here - we need to keep it for the selected process
+        } else {
+          release(&p->lock);
+        }
+      } else {
+        release(&p->lock);
+      }
+    }
+    
+    // If we found a process to run, run it
+    if(best_proc != 0) {
+      p = best_proc;
+      // p->lock is already held from the loop above
+      
+      // Calculate time slice for this process
+      p->time_slice = calculate_time_slice();
+      
+      p->state = RUNNING;
+      c->proc = p;
+      
+      // Record start time for vruntime updates
+      uint64 start_ticks;
+      acquire(&tickslock);
+      start_ticks = ticks;
+      release(&tickslock);
+      
+      swtch(&c->context, &p->context);
+
+      // Process is done running for now.
+      // Update vruntime based on actual time spent
+      uint64 end_ticks;
+      acquire(&tickslock);
+      end_ticks = ticks;
+      release(&tickslock);
+      
+      uint64 elapsed = end_ticks > start_ticks ? end_ticks - start_ticks : 1;
+      update_vruntime(p, elapsed);
+      
+      // Process should have changed its p->state before coming back.
+      c->proc = 0;
+      found = 1;
+      release(&p->lock);
+    }
+#elif defined(FCFS)
     // FCFS Scheduler: Find the RUNNABLE process with earliest creation time
     struct proc *earliest_proc = 0;
     uint64 earliest_time = 0;
